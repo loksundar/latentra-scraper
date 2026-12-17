@@ -59,6 +59,18 @@ WAF_BLOCK_THRESHOLD = 2
 HEARTBEAT_ABORT_AFTER = 3
 HEARTBEAT_RETRIES = 2
 
+# Unreachable-site breaker. On 2026-12-17 several runners lost their route to
+# the site mid-run (every POST: "[Errno 101] Network is unreachable" after a
+# long connect hang). Each batch then burned 4 attempts x ~5 min and the jobs
+# sat until the 60-min OS kill, delaying the auto-rerun by an hour. Now the
+# connect phase is bounded, and after UNREACHABLE_THRESHOLD consecutive
+# batches fail at the connection level the rest are deferred without trying;
+# the post-cooldown pass gets one fresh chance, then fails fast so CI marks
+# the job red and rerun-failed.yml retries it on a new runner (new IP).
+INGEST_CONNECT_TIMEOUT = 15
+INGEST_READ_TIMEOUT = 180
+UNREACHABLE_THRESHOLD = 3
+
 
 def _check_url(url: str):
     """Return 'alive', 'dead', or 'unknown' for a single URL."""
@@ -98,6 +110,7 @@ class IngestPipeline:
         self.batches = {}  # (source, company_slug) -> list of job dicts
         self.gzip_enabled = True  # flips off for the run if server can't decode
         self.consecutive_403_losses = 0  # WAF circuit breaker state
+        self.consecutive_conn_failures = 0  # unreachable-site breaker state
         # Set by the spider_idle signal, which Scrapy fires only when the
         # scheduler is empty and nothing is in flight — i.e. right before a
         # natural "finished" close. Any other close (CLOSESPIDER_TIMEOUT,
@@ -259,6 +272,9 @@ class IngestPipeline:
                 f"{INGEST_COOLDOWN_SECONDS}s before the final retry pass"
             )
             time.sleep(INGEST_COOLDOWN_SECONDS)
+            # One fresh chance after the cooldown; trips again after
+            # UNREACHABLE_THRESHOLD connection failures in a row.
+            self.consecutive_conn_failures = 0
             for company_slug, payload in deferred:
                 ok, ins, upd, deleted = self._send_batch(spider, company_slug, payload)
                 if not ok:
@@ -285,7 +301,7 @@ class IngestPipeline:
         sent_hb = 0
         hb_failures = 0
         for source, company_slug in heartbeat:
-            if self._waf_blocked():
+            if self._waf_blocked() or self._unreachable():
                 break
             if hb_failures >= HEARTBEAT_ABORT_AFTER:
                 spider.logger.warning(
@@ -342,10 +358,13 @@ class IngestPipeline:
         Returns (ok, inserted, updated, deleted). ok=False means the batch
         wasn't ingested (caller may defer/retry the payload).
         """
+        if self._unreachable():
+            return False, 0, 0, 0  # site unreachable from this runner: defer, don't wait
         retries = 1 if self._waf_blocked() else INGEST_RETRIES
         data, status = self._post_batch(spider, company_slug, payload, retries)
         if data is not None:
             self.consecutive_403_losses = 0
+            self.consecutive_conn_failures = 0
             ins, upd, deleted = self._tally(spider, company_slug, payload, data)
             return True, ins, upd, deleted
 
@@ -374,6 +393,18 @@ class IngestPipeline:
         if status == 403 and depth == 0:
             self._note_403_loss(spider)
         return False, 0, 0, 0
+
+    def _note_conn_failure(self, spider, company_slug, err):
+        self.consecutive_conn_failures += 1
+        if self.consecutive_conn_failures == UNREACHABLE_THRESHOLD:
+            spider.logger.warning(
+                f"Unreachable breaker OPEN after {self.consecutive_conn_failures} "
+                f"consecutive connection failures (last: [{company_slug}] {err}) — "
+                f"deferring the remaining batches without waiting"
+            )
+
+    def _unreachable(self):
+        return self.consecutive_conn_failures >= UNREACHABLE_THRESHOLD
 
     def _note_403_loss(self, spider):
         """Count a top-level batch lost to 403s; open the breaker at threshold."""
@@ -408,7 +439,8 @@ class IngestPipeline:
                 headers["Content-Encoding"] = "gzip"
                 data = gzip.compress(body)
             try:
-                resp = req.post(self.ingest_url, data=data, headers=headers, timeout=180)
+                resp = req.post(self.ingest_url, data=data, headers=headers,
+                                timeout=(INGEST_CONNECT_TIMEOUT, INGEST_READ_TIMEOUT))
                 last_status = resp.status_code
                 if resp.status_code == 200:
                     return resp.json(), 200
@@ -431,6 +463,16 @@ class IngestPipeline:
                     # Two 403s in a row is a content-triggered WAF block, not
                     # a transient one — hand back to _send_batch to split.
                     return None, 403
+            except (req.exceptions.ConnectionError, req.exceptions.ConnectTimeout) as e:
+                # No TCP connection at all (route lost, IP dropped). Retrying
+                # with backoff on the same runner rarely helps; count it and
+                # stop early once the breaker opens.
+                spider.logger.warning(
+                    f"[{company_slug}] Ingest attempt {attempt}/{retries} could not connect: {e}"
+                )
+                if attempt == retries or attempt >= 2:
+                    self._note_conn_failure(spider, company_slug, e)
+                    return None, None
             except (req.exceptions.RequestException, ValueError) as e:
                 spider.logger.warning(
                     f"[{company_slug}] Ingest attempt {attempt}/{retries} hit: {e}"

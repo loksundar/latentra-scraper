@@ -191,3 +191,66 @@ def test_watchdog_detection():
     assert not IngestPipeline._hit_watchdog(SimpleNamespace(), 9999)  # no crawler (tests)
     off = SimpleNamespace(crawler=SimpleNamespace(settings=SimpleNamespace(getint=lambda k, d=0: 0)))
     assert not IngestPipeline._hit_watchdog(off, 9999)
+
+
+def _unreachable_post(monkeypatch):
+    """Every POST fails like 2026-12-17: no route to the site."""
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append(kwargs)
+        raise ingest_mod.req.exceptions.ConnectionError("[Errno 101] Network is unreachable")
+
+    monkeypatch.setattr(ingest_mod.req, "post", fake_post)
+    monkeypatch.setattr(ingest_mod.time, "sleep", lambda s: None)
+    return calls
+
+
+def test_post_batch_uses_bounded_connect_timeout(monkeypatch):
+    calls = patch_post(monkeypatch, [FakeResp(200)])
+    make_pipeline()._post_batch(make_spider(), "acme", make_payload(1))
+    assert calls[0]["timeout"] == (ingest_mod.INGEST_CONNECT_TIMEOUT, ingest_mod.INGEST_READ_TIMEOUT)
+
+
+def test_connection_failure_gives_up_after_two_attempts(monkeypatch):
+    calls = _unreachable_post(monkeypatch)
+    p = make_pipeline()
+    data, status = p._post_batch(make_spider(), "acme", make_payload(1))
+    assert data is None and status is None
+    assert len(calls) == 2                      # not 4 long attempts
+    assert p.consecutive_conn_failures == 1
+
+
+def test_unreachable_breaker_defers_remaining_batches_without_posting(monkeypatch):
+    calls = _unreachable_post(monkeypatch)
+    p = make_pipeline()
+    spider = make_spider()
+    results = [p._send_batch(spider, f"c{i}", make_payload(3)) for i in range(10)]
+    assert all(not ok for ok, *_ in results)
+    # Only the first UNREACHABLE_THRESHOLD batches touch the network (2 tries each).
+    assert len(calls) == ingest_mod.UNREACHABLE_THRESHOLD * 2
+    assert p._unreachable()
+
+
+def test_success_resets_unreachable_breaker(monkeypatch):
+    p = make_pipeline()
+    p.consecutive_conn_failures = 2
+    patch_post(monkeypatch, [FakeResp(200)])
+    ok, *_ = p._send_batch(make_spider(), "acme", make_payload(1))
+    assert ok and p.consecutive_conn_failures == 0
+
+
+def test_unreachable_run_fails_fast_and_marks_batches_lost(monkeypatch, caplog):
+    calls = _unreachable_post(monkeypatch)
+    p = make_pipeline()
+    p.enabled = True
+    p.start_time = ingest_mod.time.time()
+    p.batches = {("ashby", f"c{i}"): [{"source_job_id": "1"}] for i in range(8)}
+    monkeypatch.setattr(p, "_validate_batch", lambda jobs, spider, slug: (jobs, []))
+    spider = make_spider()
+    with caplog.at_level(logging.ERROR):
+        p.close_spider(spider)
+    # First pass: 3 batches x 2 tries; second pass after cooldown: 3 x 2 again.
+    assert len(calls) == ingest_mod.UNREACHABLE_THRESHOLD * 2 * 2
+    lost = [r for r in caplog.records if "INGEST_BATCH_LOST" in r.getMessage()]
+    assert len(lost) == 8                       # CI marks the job red -> auto-rerun
