@@ -254,3 +254,117 @@ def test_unreachable_run_fails_fast_and_marks_batches_lost(monkeypatch, caplog):
     assert len(calls) == ingest_mod.UNREACHABLE_THRESHOLD * 2 * 2
     lost = [r for r in caplog.records if "INGEST_BATCH_LOST" in r.getMessage()]
     assert len(lost) == 8                       # CI marks the job red -> auto-rerun
+
+
+def _read_spool(dirpath):
+    import os
+    docs = []
+    for name in sorted(os.listdir(dirpath)):
+        with open(os.path.join(dirpath, name), "rb") as f:
+            docs.append((name, json.loads(gzip.decompress(f.read()))))
+    return docs
+
+
+def test_unreachable_run_spools_batches_instead_of_losing_them(monkeypatch, caplog, tmp_path):
+    _unreachable_post(monkeypatch)
+    monkeypatch.setenv("INGEST_SPOOL_DIR", str(tmp_path / "spool"))
+    p = make_pipeline()
+    p.enabled = True
+    p.start_time = ingest_mod.time.time()
+    p.batches = {("workday", f"c{i}"): [{"source_job_id": str(i)}] for i in range(5)}
+    monkeypatch.setattr(p, "_validate_batch", lambda jobs, spider, slug: (jobs, ["dead1"]))
+    spider = make_spider()
+    spider.companies_reached = {("workday", "c0"), ("workday", "zero1"), ("workday", "zero2")}
+    spider.companies_failed = set()
+    with caplog.at_level(logging.INFO):
+        p.close_spider(spider)
+    msgs = [r.getMessage() for r in caplog.records]
+    assert not any("INGEST_BATCH_LOST" in m for m in msgs)       # CI stays green
+    assert any(m.startswith("INGEST_SPOOLED 7 payload") for m in msgs)
+    docs = _read_spool(tmp_path / "spool")
+    assert len(docs) == 7                                        # 5 batches + 2 heartbeats
+    names = [n for n, _ in docs]
+    assert names[0].startswith("00001-workday-c0") and names[0].endswith(".json.gz")
+    first = docs[0][1]
+    assert first["v"] == 1 and first["spooled_at"].endswith("Z")
+    assert first["payload"]["company_slug"] == "c0"
+    assert first["payload"]["dead_source_job_ids"] == ["dead1"]
+    hbs = [d["payload"] for _, d in docs if d["payload"].get("heartbeat")]
+    assert sorted(h["company_slug"] for h in hbs) == ["zero1", "zero2"]
+
+
+def test_spool_disabled_keeps_lost_behaviour(monkeypatch, caplog):
+    monkeypatch.delenv("INGEST_SPOOL_DIR", raising=False)
+    p = make_pipeline()
+    assert p._spool(make_spider(), "acme", make_payload(1)) is None
+
+
+def test_spool_write_failure_falls_back_to_lost(monkeypatch, caplog, tmp_path):
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    monkeypatch.setenv("INGEST_SPOOL_DIR", str(blocker / "spool"))   # parent is a file
+    p = make_pipeline()
+    assert p._spool(make_spider(), "acme", make_payload(1)) is None
+    assert p.spooled == 0
+
+
+def test_spool_filename_is_safe(monkeypatch, tmp_path):
+    monkeypatch.setenv("INGEST_SPOOL_DIR", str(tmp_path))
+    p = make_pipeline()
+    payload = dict(make_payload(1), source="lever", company_slug="../evil slug")
+    assert p._spool(make_spider(), "../evil slug", payload)
+    import os
+    (name,) = os.listdir(tmp_path)
+    assert name == "00001-lever-_evil_slug.json.gz"
+
+
+def test_contract_error_is_lost_not_spooled(monkeypatch, caplog, tmp_path):
+    """A 400 would fail the replay too: keep the run red, write no spool file."""
+    patch_post(monkeypatch, [FakeResp(400)] * 10)
+    monkeypatch.setenv("INGEST_SPOOL_DIR", str(tmp_path / "spool"))
+    p = make_pipeline(); p.gzip_enabled = False
+    p.enabled = True; p.start_time = ingest_mod.time.time()
+    p.batches = {("ashby", "acme"): [{"source_job_id": "1"}]}
+    monkeypatch.setattr(p, "_validate_batch", lambda jobs, spider, slug: (jobs, []))
+    with caplog.at_level(logging.INFO):
+        p.close_spider(make_spider())
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("INGEST_BATCH_LOST [acme]" in m and "HTTP 400" in m for m in msgs)
+    assert not (tmp_path / "spool").exists() or not list((tmp_path / "spool").iterdir())
+
+
+def test_batch_delivered_on_second_pass_is_unspooled(monkeypatch, caplog, tmp_path):
+    """Spooled before the cooldown; delivered after it -> file removed, no double ingest."""
+    seq = [ingest_mod.req.exceptions.ConnectionError("down")] * 2 + [FakeResp(200)]
+    def fake_post(url, **kw):
+        r = seq.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+    monkeypatch.setattr(ingest_mod.req, "post", fake_post)
+    monkeypatch.setattr(ingest_mod.time, "sleep", lambda s: None)
+    monkeypatch.setenv("INGEST_SPOOL_DIR", str(tmp_path / "spool"))
+    p = make_pipeline(); p.enabled = True; p.start_time = ingest_mod.time.time()
+    p.batches = {("ashby", "acme"): [{"source_job_id": "1"}]}
+    monkeypatch.setattr(p, "_validate_batch", lambda jobs, spider, slug: (jobs, []))
+    with caplog.at_level(logging.INFO):
+        p.close_spider(make_spider())
+    assert list((tmp_path / "spool").iterdir()) == []
+    assert not any("INGEST_SPOOLED" in r.getMessage() or "INGEST_BATCH_LOST" in r.getMessage()
+                   for r in caplog.records)
+
+
+def test_spool_written_before_cooldown(monkeypatch, tmp_path):
+    """A kill during the cooldown must not lose the batch: file exists when sleep starts."""
+    _unreachable_post(monkeypatch)
+    spool = tmp_path / "spool"
+    monkeypatch.setenv("INGEST_SPOOL_DIR", str(spool))
+    seen = []
+    monkeypatch.setattr(ingest_mod.time, "sleep",
+                        lambda s: seen.append(sorted(x.name for x in spool.iterdir())) if s == ingest_mod.INGEST_COOLDOWN_SECONDS else None)
+    p = make_pipeline(); p.enabled = True; p.start_time = ingest_mod.time.time()
+    p.batches = {("ashby", "acme"): [{"source_job_id": "1"}]}
+    monkeypatch.setattr(p, "_validate_batch", lambda jobs, spider, slug: (jobs, []))
+    p.close_spider(make_spider())
+    assert seen and seen[0] == ["00001-ashby-acme.json.gz"]
+    assert sorted(x.name for x in spool.iterdir()) == ["00001-ashby-acme.json.gz"]   # no dup, no .tmp

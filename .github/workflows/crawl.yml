@@ -143,6 +143,10 @@ jobs:
       - name: Crawl ${{ matrix.spider }} (shard ${{ matrix.shard }}/${{ matrix.shards }})
         env:
           SOURCES_FILE: sources.json
+          # Batches the runner can't deliver (Hostinger's firewall blocks some
+          # runner IPs outright) are written here instead of being lost, then
+          # uploaded below; the site pulls them via api/cron-ingest-spool.php.
+          INGEST_SPOOL_DIR: spool
           SHARD_TOTAL: ${{ matrix.shards }}
           SHARD_INDEX: ${{ matrix.shard }}
         run: |
@@ -175,3 +179,17 @@ jobs:
             grep -m3 -E "^[A-Za-z]+Error: " crawl.log || true
             exit 1
           fi
+
+      # Undelivered batches (see INGEST_SPOOL_DIR). always(): upload even if a
+      # later check failed the step. The name prefix `spool-` is what
+      # api/cron-ingest-spool.php looks for; attempt in the name keeps reruns
+      # from colliding.
+      - name: Upload undelivered batches for server-side ingest
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: spool-${{ matrix.spider }}-${{ matrix.shard }}of${{ matrix.shards }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: scraper/spool/
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0     # files are already gzip

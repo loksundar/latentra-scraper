@@ -16,9 +16,11 @@ and they are not included in the upsert batch.
 """
 
 import concurrent.futures
+import datetime
 import gzip
 import json
 import os
+import re
 import time
 
 import requests as req
@@ -71,6 +73,18 @@ INGEST_CONNECT_TIMEOUT = 15
 INGEST_READ_TIMEOUT = 180
 UNREACHABLE_THRESHOLD = 3
 
+# Spool: a batch the runner could not deliver is written to INGEST_SPOOL_DIR
+# instead of being lost. CI uploads that directory as a `spool-*` artifact and
+# the site pulls it (api/cron-ingest-spool.php on Hostinger) and ingests it
+# itself, so a runner IP blocked by Hostinger's firewall no longer loses data
+# or fails the job. Unset (local runs, tests) = old behaviour: lost + error.
+SPOOL_FORMAT_VERSION = 1
+# Only failures that say "this runner can't get through" are spooled. A 400
+# (malformed batch), 401 (token) or 500 (server bug) would fail the replay the
+# same way, so those stay INGEST_BATCH_LOST and turn CI red. None = no TCP
+# connection / timeout.
+SPOOLABLE_STATUSES = {None, 403, 405, 408, 429, 502, 503, 504}
+
 
 def _check_url(url: str):
     """Return 'alive', 'dead', or 'unknown' for a single URL."""
@@ -111,6 +125,10 @@ class IngestPipeline:
         self.gzip_enabled = True  # flips off for the run if server can't decode
         self.consecutive_403_losses = 0  # WAF circuit breaker state
         self.consecutive_conn_failures = 0  # unreachable-site breaker state
+        self.spool_dir = os.environ.get("INGEST_SPOOL_DIR", "").strip()
+        self.spooled = 0              # files ever written (filename sequence)
+        self.spool_files = set()      # files still pending (not delivered after all)
+        self.last_fail_status = None  # HTTP status of the last failed _send_batch
         # Set by the spider_idle signal, which Scrapy fires only when the
         # scheduler is empty and nothing is in flight — i.e. right before a
         # natural "finished" close. Any other close (CLOSESPIDER_TIMEOUT,
@@ -259,7 +277,11 @@ class IngestPipeline:
 
             ok, ins, upd, deleted = self._send_batch(spider, company_slug, payload)
             if not ok:
-                deferred.append((company_slug, payload))
+                # Spool now, not after the cooldown: if the job is killed
+                # during the wait the batch is still in the artifact.
+                path = (self._spool(spider, company_slug, payload, quiet=True)
+                        if self.last_fail_status in SPOOLABLE_STATUSES else None)
+                deferred.append((company_slug, payload, path))
             total_inserted += ins
             total_updated += upd
             total_deleted += deleted
@@ -275,16 +297,26 @@ class IngestPipeline:
             # One fresh chance after the cooldown; trips again after
             # UNREACHABLE_THRESHOLD connection failures in a row.
             self.consecutive_conn_failures = 0
-            for company_slug, payload in deferred:
+            for company_slug, payload, path in deferred:
                 ok, ins, upd, deleted = self._send_batch(spider, company_slug, payload)
-                if not ok:
+                if ok:
+                    self._unspool(path)          # delivered after all
+                elif self.last_fail_status in SPOOLABLE_STATUSES and (
+                        path or self._spool(spider, company_slug, payload, quiet=True)):
+                    spider.logger.warning(
+                        f"[{company_slug}] batch of {len(payload['jobs'])} jobs spooled "
+                        f"for server-side ingest (HTTP {self.last_fail_status})"
+                    )
+                else:
+                    self._unspool(path)          # a replay would fail the same way
                     # INGEST_BATCH_LOST is the exact token CI greps to mark the
                     # run red. It must appear here and ONLY here — fuzzy phrases
                     # once false-alarmed when a server error message containing
                     # "Ingest failed" was echoed in a retry warning.
                     spider.logger.error(
                         f"INGEST_BATCH_LOST [{company_slug}] "
-                        f"batch of {len(payload['jobs'])} jobs lost this run"
+                        f"batch of {len(payload['jobs'])} jobs lost this run "
+                        f"(HTTP {self.last_fail_status})"
                     )
                 total_inserted += ins
                 total_updated += upd
@@ -300,15 +332,8 @@ class IngestPipeline:
         heartbeat = sorted(reached - failed - set(self.batches.keys()))
         sent_hb = 0
         hb_failures = 0
+        hb_aborted = False
         for source, company_slug in heartbeat:
-            if self._waf_blocked() or self._unreachable():
-                break
-            if hb_failures >= HEARTBEAT_ABORT_AFTER:
-                spider.logger.warning(
-                    f"{hb_failures} consecutive heartbeats failed — skipping the "
-                    f"remaining {len(heartbeat) - sent_hb - hb_failures} (ingest endpoint looks down)"
-                )
-                break
             payload = {
                 "source": source, "company_slug": company_slug, "jobs": [],
                 "dead_source_job_ids": [], "heartbeat": 1,
@@ -318,6 +343,17 @@ class IngestPipeline:
             }
             if timed_out:
                 payload["partial"] = 1
+            blocked = self._waf_blocked() or self._unreachable() or hb_failures >= HEARTBEAT_ABORT_AFTER
+            if blocked:
+                if not hb_aborted:
+                    hb_aborted = True
+                    spider.logger.warning(
+                        f"Ingest endpoint unreachable/blocked — not posting the remaining "
+                        f"{len(heartbeat) - sent_hb - hb_failures} heartbeat(s)"
+                        + (" (spooling them)" if self.spool_dir else "")
+                    )
+                self._spool(spider, company_slug, payload, quiet=True)
+                continue
             data, status = self._post_batch(spider, company_slug, payload, HEARTBEAT_RETRIES)
             if status == 200:
                 sent_hb += 1
@@ -325,8 +361,15 @@ class IngestPipeline:
             else:
                 hb_failures += 1
                 spider.logger.warning(f"[{company_slug}] heartbeat not recorded (HTTP {status})")
+                if status in SPOOLABLE_STATUSES:
+                    self._spool(spider, company_slug, payload, quiet=True)
         if heartbeat:
             spider.logger.info(f"Heartbeats: {sent_hb}/{len(heartbeat)} zero-job companies marked healthy")
+        if self.spool_files:
+            spider.logger.warning(
+                f"INGEST_SPOOLED {len(self.spool_files)} payload(s) written to {self.spool_dir} — "
+                f"the site ingests them from the run's spool artifact"
+            )
 
         spider.logger.info(
             f"Ingest totals: {total_inserted} inserted, {total_updated} updated, "
@@ -359,6 +402,7 @@ class IngestPipeline:
         wasn't ingested (caller may defer/retry the payload).
         """
         if self._unreachable():
+            self.last_fail_status = None
             return False, 0, 0, 0  # site unreachable from this runner: defer, don't wait
         retries = 1 if self._waf_blocked() else INGEST_RETRIES
         data, status = self._post_batch(spider, company_slug, payload, retries)
@@ -388,10 +432,12 @@ class IngestPipeline:
             ok = ok1 and ok2
             if depth == 0 and not ok:
                 self._note_403_loss(spider)
+                self.last_fail_status = 403
             return ok, i1 + i2, u1 + u2, d1 + d2
 
         if status == 403 and depth == 0:
             self._note_403_loss(spider)
+        self.last_fail_status = status
         return False, 0, 0, 0
 
     def _note_conn_failure(self, spider, company_slug, err):
@@ -405,6 +451,44 @@ class IngestPipeline:
 
     def _unreachable(self):
         return self.consecutive_conn_failures >= UNREACHABLE_THRESHOLD
+
+    def _unspool(self, path):
+        if path and path in self.spool_files:
+            self.spool_files.discard(path)
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def _spool(self, spider, company_slug, payload, quiet=False):
+        """Write an undeliverable payload to the spool dir. Returns its path, or None."""
+        if not self.spool_dir:
+            return None
+        seq = self.spooled + 1
+        try:
+            os.makedirs(self.spool_dir, exist_ok=True)
+            safe = re.sub(r"[^A-Za-z0-9_-]+", "_", f"{payload.get('source', '')}-{company_slug}")[:120]
+            path = os.path.join(self.spool_dir, f"{seq:05d}-{safe}.json.gz")
+            doc = {
+                "v": SPOOL_FORMAT_VERSION,
+                "spooled_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "payload": payload,
+            }
+            tmp = path + ".tmp"           # atomic: a kill mid-write leaves no half file
+            with open(tmp, "wb") as f:
+                f.write(gzip.compress(json.dumps(doc).encode("utf-8")))
+            os.replace(tmp, path)
+        except (OSError, TypeError, ValueError) as e:
+            spider.logger.error(f"[{company_slug}] could not spool payload: {e}")
+            return None
+        self.spooled = seq
+        self.spool_files.add(path)
+        if not quiet:
+            spider.logger.warning(
+                f"[{company_slug}] batch of {len(payload.get('jobs', []))} jobs spooled "
+                f"for server-side ingest"
+            )
+        return path
 
     def _note_403_loss(self, spider):
         """Count a top-level batch lost to 403s; open the breaker at threshold."""
