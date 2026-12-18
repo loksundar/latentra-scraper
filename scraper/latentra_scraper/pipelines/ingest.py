@@ -79,11 +79,14 @@ UNREACHABLE_THRESHOLD = 3
 # itself, so a runner IP blocked by Hostinger's firewall no longer loses data
 # or fails the job. Unset (local runs, tests) = old behaviour: lost + error.
 SPOOL_FORMAT_VERSION = 1
-# Only failures that say "this runner can't get through" are spooled. A 400
-# (malformed batch), 401 (token) or 500 (server bug) would fail the replay the
-# same way, so those stay INGEST_BATCH_LOST and turn CI red. None = no TCP
-# connection / timeout.
-SPOOLABLE_STATUSES = {None, 403, 405, 408, 429, 502, 503, 504}
+# Only failures a later replay can fix are spooled. A 400 (malformed batch) or
+# 401 (token) would fail the replay the same way, so those stay
+# INGEST_BATCH_LOST and turn CI red. 500 is spooled: on 2026-12-18 it was
+# Hostinger's DB connection limit ("[2002] Operation not permitted"), which is
+# transient; a persistent server bug still shows (jobs-ingest logs it in
+# scrape_runs and the replay gives up after 40 h; cron-monitor reports both).
+# None = no TCP connection / timeout.
+SPOOLABLE_STATUSES = {None, 403, 405, 408, 429, 500, 502, 503, 504}
 
 
 def _check_url(url: str):
